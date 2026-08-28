@@ -1,0 +1,214 @@
+services:
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.0
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "2181"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    volumes:
+      - zookeeper_data:/var/lib/zookeeper/data
+
+  kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    ports:
+      - "41922:9092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:29092,PLAINTEXT_HOST://0.0.0.0:9092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://127.0.0.1:41922
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: 6
+    healthcheck:
+      test: ["CMD", "kafka-topics", "--bootstrap-server", "localhost:29092", "--list"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+
+  kafka-init:
+    image: confluentinc/cp-kafka:7.6.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists \
+          --topic ecommerce.events --partitions 6 --replication-factor 1
+        kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists \
+          --topic ecommerce.events.dlq --partitions 3 --replication-factor 1
+        echo "Topics created"
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "41580:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: streamguard
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+      KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
+
+  postgres:
+    image: postgres:16-alpine
+    ports:
+      - "41432:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-streamguard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-streamguard_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-streamguard}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-streamguard}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.11.0
+    ports:
+      - "41601:9200"
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: "-Xms512m -Xmx512m"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+
+  spark-master:
+    profiles: [spark]
+    image: bitnamilegacy/spark:3.5.3
+    environment:
+      SPARK_MODE: master
+      POSTGRES_USER: ${POSTGRES_USER:-streamguard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-streamguard_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-streamguard}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_JDBC_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-streamguard}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_TOPIC_EVENTS: ${KAFKA_TOPIC_EVENTS:-ecommerce.events}
+      KAFKA_TOPIC_DLQ: ${KAFKA_TOPIC_DLQ:-ecommerce.events.dlq}
+      ELASTICSEARCH_URL: http://elasticsearch:9200
+      ELASTICSEARCH_INDEX_EVENTS: ${ELASTICSEARCH_INDEX_EVENTS:-streamguard-events}
+      SPARK_RPC_AUTHENTICATION_ENABLED: "no"
+      SPARK_RPC_ENCRYPTION_ENABLED: "no"
+      SPARK_LOCAL_STORAGE_ENCRYPTION_ENABLED: "no"
+      SPARK_SSL_ENABLED: "no"
+    ports:
+      - "8080:8080"
+      - "7077:7077"
+    volumes:
+      - ./streaming:/opt/streamguard/streaming
+      - ./fraud:/opt/streamguard/fraud
+      - ./data:/opt/streamguard/data
+      - spark_checkpoint:/opt/streamguard/checkpoint
+
+  spark-worker:
+    profiles: [spark]
+    image: bitnamilegacy/spark:3.5.3
+    depends_on:
+      - spark-master
+    environment:
+      SPARK_MODE: worker
+      SPARK_MASTER_URL: spark://spark-master:7077
+      POSTGRES_USER: ${POSTGRES_USER:-streamguard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-streamguard_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-streamguard}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_JDBC_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-streamguard}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_TOPIC_EVENTS: ${KAFKA_TOPIC_EVENTS:-ecommerce.events}
+      KAFKA_TOPIC_DLQ: ${KAFKA_TOPIC_DLQ:-ecommerce.events.dlq}
+      ELASTICSEARCH_URL: http://elasticsearch:9200
+      ELASTICSEARCH_INDEX_EVENTS: ${ELASTICSEARCH_INDEX_EVENTS:-streamguard-events}
+      SPARK_WORKER_MEMORY: 2G
+      SPARK_WORKER_CORES: 2
+      SPARK_RPC_AUTHENTICATION_ENABLED: "no"
+      SPARK_RPC_ENCRYPTION_ENABLED: "no"
+      SPARK_LOCAL_STORAGE_ENCRYPTION_ENABLED: "no"
+      SPARK_SSL_ENABLED: "no"
+    volumes:
+      - ./streaming:/opt/streamguard/streaming
+      - ./fraud:/opt/streamguard/fraud
+      - ./data:/opt/streamguard/data
+      - spark_checkpoint:/opt/streamguard/checkpoint
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    ports:
+      - "41827:41827"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      PYTHONPATH: /app/backend:/app
+      POSTGRES_USER: ${POSTGRES_USER:-streamguard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-streamguard_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-streamguard}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-streamguard}:${POSTGRES_PASSWORD:-streamguard_dev}@postgres:5432/${POSTGRES_DB:-streamguard}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      ELASTICSEARCH_URL: http://elasticsearch:9200
+      BACKEND_HOST: 0.0.0.0
+      BACKEND_PORT: 41827
+      CORS_ORIGINS: http://localhost:41731,http://127.0.0.1:41731
+      LOG_LEVEL: INFO
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:41827/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    volumes:
+      - ./backend:/app/backend
+      - ./fraud:/app/fraud
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: http://localhost:41827
+    ports:
+      - "41731:41731"
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  zookeeper_data:
+  kafka_data:
+  postgres_data:
+  elasticsearch_data:
+  spark_checkpoint:
